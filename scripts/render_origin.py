@@ -130,21 +130,13 @@ def render(root: Path) -> list[dict]:
 {read_timeout}{affinity}    }}""")
     site = by_path["/etc/nginx/sites-available/origin-server"]["content"]
     second = site[site.index("server {", site.index("server {") + 1) :]
-    health = json.dumps(
-        {
-            "status": "healthy",
-            "component": "origin-server",
-            "applications": [app["id"] for app in app_list],
-        },
-        separators=(",", ":"),
-    )
     by_path["/etc/nginx/sites-available/origin-server"]["content"] = (
-        f"""server {{
+        """server {
     listen 80 reuseport backlog=4096;
     server_name _;
-    location = /health {{ default_type application/json; return 200 '{health}'; }}
-    location = / {{ root /var/www/html; try_files /index.html =404; }}
-    location / {{ return 404; }}
+    location = /health { alias /var/www/html/health.json; default_type application/json; add_header Cache-Control "no-store"; }
+    location = / { root /var/www/html; try_files /index.html =404; }
+    location / { return 404; }
 """
         + "\n".join(routes)
         + "\n}\n\n"

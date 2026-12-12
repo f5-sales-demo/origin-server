@@ -104,6 +104,19 @@ def main() -> int:
                 ).read_text(),
             },
             {
+                "path": "/usr/local/bin/origin-health-report",
+                "permissions": "0755",
+                "content": (source / "scripts/health_report.py").read_text(),
+            },
+            {
+                "path": "/etc/systemd/system/origin-health.service",
+                "content": (source / "provisioning/origin-health.service").read_text(),
+            },
+            {
+                "path": "/etc/systemd/system/origin-health.timer",
+                "content": (source / "provisioning/origin-health.timer").read_text(),
+            },
+            {
                 "path": "/opt/origin-server/applications.json",
                 "content": manifest.read_text(),
             },
@@ -219,6 +232,12 @@ def main() -> int:
     try:
         if args.provision:
             require_native_root(args.root)
+            subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=False)
+            subprocess.run(
+                ["/usr/bin/systemctl", "enable", "--now", "origin-health.timer"],
+                check=False,
+            )
+            subprocess.run(["/usr/local/bin/origin-health-report"], check=False)
             subprocess.run(["/usr/local/bin/demo-origin-provision"], check=True)
         receipt.update(
             status="provisioned" if args.provision else "staged", completed=time.time()
