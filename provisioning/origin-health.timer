@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the published origin health report
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=15s
+AccuracySec=1s
+Unit=origin-health.service
+
+[Install]
+WantedBy=timers.target

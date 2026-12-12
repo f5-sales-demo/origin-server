@@ -21,6 +21,14 @@ python3 /usr/local/lib/origin/application_manifest.py --manifest /opt/origin-ser
 
 The generated map must contain exactly nine published prefixes. `/health`, running containers and successful HTTP status are health evidence only. VAmPI returns JSON, whoami returns plain text, and every other content assertion must match the declared application identity and type.
 
+`/health` is derived from a probe of each application's first declared port, refreshed every 15
+seconds by `origin-health.timer`, and served from `/var/www/html/health.json`. The body keeps
+`status`, `component` and `applications`, and adds `applications_healthy`,
+`applications_unhealthy` and `checked_at`. `status` is `healthy` only when every application
+answers; otherwise it is `degraded` and the stopped families are named in
+`applications_unhealthy`. The endpoint still returns HTTP 200 whenever nginx is serving, so it
+remains an origin-pool liveness check; read the body, not the status code, to judge applications.
+
 ## Complete workflow and browser verification
 
 Use private output directories on the origin VM. Set `ORIGIN_BASE` and `EVIDENCE_DIR` to the reviewed base URL

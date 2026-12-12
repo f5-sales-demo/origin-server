@@ -85,6 +85,7 @@ check_contains "health-lists-vampi" '"vampi"' "$HEALTH"
 check_contains "health-lists-httpbin" '"httpbin"' "$HEALTH"
 check_contains "health-lists-whoami" '"whoami"' "$HEALTH"
 check_contains "health-lists-csd-demo" '"csd-demo"' "$HEALTH"
+check_contains "health-reports-no-unhealthy" '"applications_unhealthy":[]' "$HEALTH"
 
 LANDING=$(curl -sf --max-time 5 -o /dev/null -w "%{http_code}" "${BASE}/" 2>/dev/null || echo "000")
 check "landing-page-200" "200" "$LANDING"

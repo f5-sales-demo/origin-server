@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish observed origin application health
+Documentation=https://f5-sales-demo.github.io/origin-server/
+After=docker.service nginx.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/origin-health-report
+Nice=5
