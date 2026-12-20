@@ -4,7 +4,9 @@
 
 - Repository: `f5-sales-demo/origin-server`
 - Issue: `#823`
+- Draft pull request: `#824`
 - Branch: `feature/823-azure-php2shell-fixture`
+- Implementation commit: `aebd34fb677636f7e1c467309610063ac4ad04fb`
 - Base: `a1bd03009a5d7cf7b061462bf04484d102eb29fc` (`origin/main` when last fetched)
 - Status: draft implementation; issue acceptance is not complete
 
@@ -93,6 +95,26 @@ The Ubuntu system Python does not have pytest. A temporary `uv` environment
 with pytest alone also lacks PyYAML/Jinja2, and a full-suite collection needs
 `PYTHONPATH=tests` for one historical unqualified support import. Use the
 commands above; these are environment diagnostics, not product test failures.
+
+## Draft PR and CI state
+
+Draft PR `#824` was opened from the branch and implementation commit recorded
+above. Its body deliberately uses `Refs #823`, and auto-merge is disabled.
+
+The `Check linked issues` job in workflow run `50666120974` (job
+`156339548086`) fails because the repository policy requires a closing issue
+reference. This failure is intentional while the live acceptance gaps below
+remain open: replacing `Refs #823` with a closing keyword would falsely imply
+that merging this implementation completes issue `#823`.
+
+Retain `Refs #823`, keep the PR in draft, and accept that linked-issue check as
+an explicit incomplete-acceptance signal until either:
+
+1. live qualification and cleanup satisfy the issue acceptance boundary; or
+2. the remaining live work is deliberately split into a separately tracked
+   issue and both the original issue and PR accurately document that boundary.
+
+Do not enable auto-merge or rewrite the reference merely to make CI green.
 
 ## Acceptance gaps and next iteration
 
