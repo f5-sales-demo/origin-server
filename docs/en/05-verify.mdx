@@ -61,6 +61,54 @@ explains the signup/reset journal and JWT repair. Full current-source verificati
 clean showcase rebuild remain open in [WAAP's
 tracker](https://f5-sales-demo.github.io/webapp-api-protection/en/origin-traffic-remediation-tasks/).
 
+## Saved WAF evidence for the PHP2Shell route
+
+Run the offline tool from the repository root with Python 3.11 or later.
+Set `EVIDENCE_DIR` to the private directory containing the saved evidence.
+
+```bash
+python3 scripts/php2shell_qualification.py assemble \
+  --journal "$EVIDENCE_DIR/journal.json" \
+  --xcsh-waf "$EVIDENCE_DIR/waf.json" \
+  --readback "$EVIDENCE_DIR/readback.json" \
+  --edge-access-log "$EVIDENCE_DIR/edge.jsonl" \
+  --output "$EVIDENCE_DIR/evidence.json" \
+  --signature 200204115
+```
+
+Use the following normalized input fields:
+
+- The client journal contains `schema_version` set to `1`, `owned_prefix` set to
+  `/php2shell-823/`, a boolean `completed` flag, and `requests` with `request_id`
+  and integer HTTP `status`.
+- The xcsh WAF JSON contains an `observed` evidence object directly or under
+  `details.evidence`. It supplies the exact UUID in `request.requestId`, a
+  `waf_sec_event` with its actual action, and the matched signature IDs.
+- The route and policy readback contains `route` set to `/php2shell-823/`, the
+  boolean flags `deployment_verified`, `route_verified`, and `policy_verified`,
+  and `configured_actions` keyed by signature ID.
+- The independent edge access JSONL contains `request_id`, integer `status`,
+  and boolean `upstream_forwarded`. Use false only when the edge record
+  establishes that it never forwarded the request. An absent origin row
+  cannot establish forwarding state.
+- The origin access JSONL contains `request_id` and integer `status`. Pass it
+  as `--origin-access-log` or `--access-log`. You can supply both edge and
+  origin logs as separate inputs.
+
+`Yes` requires one exact join across the client, WAF, and edge logs, with the
+intended signature, configured and observed block, matching HTTP 403, and
+explicit confirmation of no forwarding. A same-ID origin row contradicts
+that result. `No` requires one exact join across the client, WAF, and origin
+logs, with the intended signature, configured and observed report, matching
+2xx/3xx, and route-specific remediation. If a same-ID edge record is supplied
+for `No`, it must confirm forwarding and the same status.
+
+The tool writes a sanitized mode-0600 evidence file and prints its result.
+Malformed, missing, duplicate, or contradictory evidence returns `failed` and
+exits nonzero. Check the exit status before relying on the output file. An
+input error can leave an earlier file in place. Recheck an assembled file
+offline with the `classify` subcommand, `--evidence`, and `--signature`.
+
 ## AWS Juice Shop Verification
 
 Run these checks from the Terraform root that consumes `terraform/modules/aws-juice-shop`. Expose the module outputs from that root, then capture them:
