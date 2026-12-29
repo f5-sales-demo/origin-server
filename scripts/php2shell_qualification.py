@@ -409,10 +409,11 @@ def assemble_evidence(
     signature = waf["signature_id"]
     remediation = []
     if configuration["configured_actions"].get(signature) == "report":
-        remediation = [
+        instruction = (
             f"Set signature {signature} to block in the WAF policy for {OWNED_PREFIX} "
             "and verify the effective route policy."
-        ]
+        )
+        remediation.append(instruction)
     return {
         "journal": {
             "completed": journal["completed"],
