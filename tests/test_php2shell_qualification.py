@@ -3,11 +3,14 @@
 import base64
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+REQUEST_ID = "82f1c972-f5a7-4fd5-9956-bafd8eebf3b4"
+TARGET_SIGNATURE = "200204115"
 
 
 def module():
@@ -22,7 +25,7 @@ def module():
 
 
 def evidence(action: str, status: int, configured_action: str):
-    request_id = "82f1c972-f5a7-4fd5-9956-bafd8eebf3b4"
+    request_id = REQUEST_ID
     return {
         "journal": {
             "completed": True,
@@ -113,10 +116,156 @@ def test_malformed_waf_or_access_event_fails_instead_of_raising(collection, malf
     assert "malformed event" in result["reasons"][0]
 
 
+def assembly_inputs(action="report", status=200, configured="SIG_REPORT"):
+    source = evidence(action, status, configured)
+    xcsh = {
+        "status": "observed",
+        "request": {"requestId": REQUEST_ID},
+        "event": {
+            "type": "waf_sec_event",
+            "action": action,
+            "recommendedAction": "block",
+            "signatures": [{"id": TARGET_SIGNATURE}, {"id": "200004107"}],
+            "virtualHost": "private-virtual-host",
+        },
+    }
+    journal = {
+        **source["journal"],
+        "schema_version": 1,
+        "owned_prefix": "/php2shell-823/",
+    }
+    journal["requests"][0]["path"] = "/php2shell-823/?private-query"
+    readback = {
+        **source["configuration"],
+        "route": "/php2shell-823/",
+        "policy": "private-policy",
+        "explanation": "private-explanation",
+    }
+    return journal, xcsh, readback, source["access_events"]
+
+
+@pytest.mark.parametrize(
+    ("action", "status", "configured", "expected"),
+    [
+        ("BLOCK_REQUEST", 403, "SIG_BLOCK", "Yes"),
+        (" REPORT ", 302, "SIG_REPORT", "No"),
+        ("report", 403, "SIG_REPORT", "failed"),
+        ("block", 200, "SIG_BLOCK", "failed"),
+        ("block", 403, "SIG_REPORT", "failed"),
+    ],
+)
+def test_assemble_normalizes_and_classifies_saved_evidence(
+    action, status, configured, expected
+):
+    qualify = module()
+    journal, xcsh, readback, access = assembly_inputs(action, status, configured)
+    access.insert(0, {"request_id": "-", "status": 200})
+    assembled = qualify.assemble_evidence(
+        journal,
+        {"details": {"evidence": xcsh}},
+        readback,
+        map(json.dumps, access),
+        {TARGET_SIGNATURE},
+    )
+    assert "private-" not in json.dumps(assembled)
+    assert len(assembled["access_events"]) == 1
+    result = qualify.classify(assembled, {TARGET_SIGNATURE})
+    assert result["result"] == expected
+    if expected == "No":
+        assert f"{TARGET_SIGNATURE}=report" in result["configuration_explanation"]
+        assert "/php2shell-823/" in result["remediation"][0]
+
+
+@pytest.mark.parametrize("source", ["journal", "access"])
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "different status"])
+def test_assemble_preserves_failures_instead_of_discarding_conflicting_rows(
+    source, problem
+):
+    qualify = module()
+    journal, xcsh, readback, access = assembly_inputs()
+    rows = journal["requests"] if source == "journal" else access
+    if problem == "missing":
+        rows.clear()
+    elif problem == "duplicate":
+        rows.append({**rows[0], "status": 201})
+    else:
+        rows[0]["status"] = 201
+    assembled = qualify.assemble_evidence(
+        journal, xcsh, readback, map(json.dumps, access), {TARGET_SIGNATURE}
+    )
+    result = qualify.classify(assembled, {TARGET_SIGNATURE})
+    assert result["result"] == "failed"
+    assert "request-ID join" in result["reasons"][0]
+
+
+@pytest.mark.parametrize("status", ["missing", "ambiguous", "unavailable"])
+def test_assemble_requires_observed_waf_evidence(status):
+    qualify = module()
+    journal, xcsh, readback, access = assembly_inputs()
+    xcsh["status"] = status
+    with pytest.raises(qualify.EvidenceError, match="one observed WAF event"):
+        qualify.assemble_evidence(
+            journal, xcsh, readback, map(json.dumps, access), {TARGET_SIGNATURE}
+        )
+
+
+def test_assemble_rejects_duplicate_intended_signatures():
+    qualify = module()
+    journal, xcsh, readback, access = assembly_inputs()
+    xcsh["event"]["signatures"].append({"id": TARGET_SIGNATURE})
+    with pytest.raises(qualify.EvidenceError, match="one intended signature"):
+        qualify.assemble_evidence(
+            journal, xcsh, readback, map(json.dumps, access), {TARGET_SIGNATURE}
+        )
+
+
+def test_assemble_cli_writes_private_evidence_and_fails_without_origin_row(
+    tmp_path, monkeypatch, capsys
+):
+    qualify = module()
+    journal, xcsh, readback, _ = assembly_inputs("block", 403, "SIG_BLOCK")
+    journal_path = tmp_path / "journal.json"
+    log_path = tmp_path / "access.jsonl"
+    output = tmp_path / "evidence.json"
+    log_path.touch()
+    argv = [
+        "php2shell_qualification.py",
+        "assemble",
+        "--access-log",
+        str(log_path),
+        "--signature",
+        TARGET_SIGNATURE,
+    ]
+    for source, path, document in (
+        ("--journal", journal_path, journal),
+        ("--xcsh-waf", tmp_path / "waf.json", xcsh),
+        ("--readback", tmp_path / "readback.json", readback),
+    ):
+        path.write_text(json.dumps(document))
+        argv.extend([source, str(path)])
+    argv.extend(["--output", str(output)])
+    monkeypatch.setattr(sys, "argv", argv)
+    assert qualify.main() == 1
+    assert "request-ID join" in json.loads(capsys.readouterr().out)["reasons"][0]
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert json.loads(output.read_text())["access_events"] == []
+
+    original = journal_path.read_text()
+    argv[-1] = str(journal_path)
+    assert qualify.main() == 1
+    assert "differ from all inputs" in json.loads(capsys.readouterr().out)["reasons"][0]
+    assert journal_path.read_text() == original
+
+
 def test_private_recipe_is_bounded_and_journal_omits_payload(tmp_path):
     qualify = module()
     secret = b"private multipart payload"
     query_material = "private-query-material"
+    provenance: dict[str, str | list[str]] = {
+        "cve": "CVE-2026-109618",
+        "test_case": "session-upload-progress-1",
+        "signature_ids": ["200204115", "200103697"],
+    }
     recipe = {
         "schema_version": 1,
         "requests": [
@@ -125,11 +274,7 @@ def test_private_recipe_is_bounded_and_journal_omits_payload(tmp_path):
                 "path": f"/php2shell-823/index.php?probe={query_material}",
                 "headers": {"Content-Type": "multipart/form-data; boundary=fixture"},
                 "body_base64": base64.b64encode(secret).decode(),
-                "provenance": {
-                    "cve": "CVE-2026-109618",
-                    "test_case": "session-upload-progress-1",
-                    "signature_ids": ["200204115", "200103697"],
-                },
+                "provenance": provenance,
             }
         ],
     }
@@ -147,7 +292,7 @@ def test_private_recipe_is_bounded_and_journal_omits_payload(tmp_path):
     assert len(journal_entry["query_sha256"]) == 64
     assert journal_entry["body_bytes"] == len(secret)
     assert len(journal_entry["body_sha256"]) == 64
-    assert journal_entry["provenance"] == recipe["requests"][0]["provenance"]
+    assert journal_entry["provenance"] == provenance
 
 
 def test_recipe_rejects_out_of_scope_and_unbounded_requests(tmp_path):

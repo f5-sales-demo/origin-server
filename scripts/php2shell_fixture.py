@@ -107,7 +107,7 @@ def install_nginx_text(source: str) -> str:
     if installed:
         return source
     lines = source.splitlines(keepends=True)
-    candidates = []
+    candidates: list[int] = []
     fallback = re.compile(r"^\s*location\s+/\s*{\s*return\s+404;\s*}\s*$")
     listener = re.compile(r"^\s*listen\s+(?:[^;]*:)?80(?:\s|;)")
     for start, end in _server_ranges(lines):
