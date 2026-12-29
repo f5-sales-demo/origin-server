@@ -18,11 +18,13 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from typing import TypeGuard
 
 OWNED_PREFIX = "/php2shell-823/"
 MAX_REQUESTS = 16
@@ -362,7 +364,7 @@ def _readback_configuration(readback: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _http_status(value: Any) -> bool:
+def _http_status(value: Any) -> TypeGuard[int]:
     return (
         isinstance(value, int)
         and not isinstance(value, bool)
@@ -371,7 +373,7 @@ def _http_status(value: Any) -> bool:
 
 
 def _matching_rows(
-    rows: Iterable[Any], request_id: str, source: str
+    rows: Iterable[Any], request_id: str, source: str, *, edge: bool = False
 ) -> list[dict[str, Any]]:
     matches = []
     for value in rows:
@@ -381,7 +383,15 @@ def _matching_rows(
             message = f"{source} contains a malformed request ID or HTTP status"
             raise EvidenceError(message)
         if row_id == request_id:
-            matches.append({"request_id": row_id, "status": status})
+            match = {"request_id": row_id, "status": status}
+            if edge:
+                forwarded = row.get("upstream_forwarded")
+                if not isinstance(forwarded, bool):
+                    raise EvidenceError(
+                        "edge access row requires a boolean upstream_forwarded"
+                    )
+                match["upstream_forwarded"] = forwarded
+            matches.append(match)
     return matches
 
 
@@ -391,6 +401,8 @@ def assemble_evidence(
     readback: dict[str, Any],
     access_lines: Iterable[str],
     intended_signatures: set[str],
+    *,
+    edge_access_lines: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Project existing telemetry onto the classifier's evidence schema."""
     if not intended_signatures or not intended_signatures <= TARGET_SIGNATURES:
@@ -425,6 +437,12 @@ def assemble_evidence(
             request_id,
             "origin access log",
         ),
+        "edge_access_events": _matching_rows(
+            (json.loads(line) for line in edge_access_lines if line.strip()),
+            request_id,
+            "edge access log",
+            edge=True,
+        ),
         "configuration": configuration,
         "remediation": remediation,
     }
@@ -458,10 +476,42 @@ def _validated_configuration(configuration: Any) -> dict[str, Any]:
     return configuration
 
 
+def _matches_status(rows: list[dict[str, Any]], status: int) -> bool:
+    return (
+        len(rows) == 1
+        and _http_status(rows[0].get("status"))
+        and rows[0]["status"] == status
+    )
+
+
+def _access_confirms(
+    action: Any,
+    status: int,
+    origin: list[dict[str, Any]],
+    edge: list[dict[str, Any]],
+) -> bool:
+    if action == "block":
+        return (
+            _matches_status(edge, status)
+            and edge[0].get("upstream_forwarded") is False
+            and not origin
+        )
+    if action == "report":
+        return _matches_status(origin, status) and (
+            not edge
+            or (
+                _matches_status(edge, status)
+                and edge[0].get("upstream_forwarded") is True
+            )
+        )
+    return False
+
+
 def _join_events(
     journal: list[dict[str, Any]],
     waf_events: list[dict[str, Any]],
     access_events: list[dict[str, Any]],
+    edge_access_events: list[dict[str, Any]],
     intended_signatures: set[str],
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     counts = Counter(
@@ -473,20 +523,23 @@ def _join_events(
         status = request.get("status")
         if not isinstance(request_id, str) or not request_id or counts[request_id] != 1:
             continue
-        access = [row for row in access_events if row.get("request_id") == request_id]
         waf = [row for row in waf_events if row.get("request_id") == request_id]
-        if len(access) != 1 or len(waf) != 1:
+        if len(waf) != 1:
             continue
         signature = waf[0].get("signature_id")
-        access_status = access[0].get("status")
         if (
             isinstance(signature, str)
             and signature in intended_signatures
             and _http_status(status)
-            and _http_status(access_status)
-            and access_status == status
         ):
-            joined.append((request, waf[0]))
+            origin = [
+                row for row in access_events if row.get("request_id") == request_id
+            ]
+            edge = [
+                row for row in edge_access_events if row.get("request_id") == request_id
+            ]
+            if _access_confirms(waf[0].get("action"), status, origin, edge):
+                joined.append((request, waf[0]))
     return joined
 
 
@@ -502,23 +555,25 @@ def _validated_join(
         raise EvidenceError("request journal is absent or incomplete")
     journal = journal_document.get("requests", [])
     waf_events = evidence.get("waf_events", [])
-    access_events = evidence.get("access_events", [])
-    if not all(
-        isinstance(events, list) for events in (journal, waf_events, access_events)
-    ):
-        raise EvidenceError("event collections are malformed")
+    access_events = evidence.get("access_events", [])  # origin observations
+    edge_access_events = evidence.get("edge_access_events", [])
     for source, events in (
         ("client journal entries", journal),
         ("WAF events", waf_events),
-        ("access events", access_events),
+        ("origin access events", access_events),
+        ("edge access events", edge_access_events),
     ):
+        if not isinstance(events, list):
+            raise EvidenceError("event collections are malformed")
         if not all(isinstance(event, dict) for event in events):
             message = f"{source} contain a malformed event"
             raise EvidenceError(message)
-    joined = _join_events(journal, waf_events, access_events, intended_signatures)
+    joined = _join_events(
+        journal, waf_events, access_events, edge_access_events, intended_signatures
+    )
     if len(joined) != 1:
         raise EvidenceError(
-            "expected exactly one client, WAF, and access-event request-ID join"
+            "expected one client/WAF/access request-ID join with consistent forwarding evidence"
         )
     request, event = joined[0]
     return configuration, request, event
@@ -577,8 +632,17 @@ def classify(evidence: dict[str, Any], intended_signatures: set[str]) -> dict[st
 def _assemble_from_files(args: argparse.Namespace) -> dict[str, Any]:
     sources = (args.journal, args.xcsh_waf, args.readback, args.access_log)
     try:
-        if any(args.output.resolve() == path.resolve() for path in sources):
+        output = args.output.resolve()
+        if any(
+            output == path.resolve()
+            for path in (*sources, args.edge_access_log)
+            if path is not None
+        ):
             return _failure("evidence output must differ from all inputs")
+        if args.edge_access_log is not None and any(
+            args.edge_access_log.samefile(path) for path in sources if path is not None
+        ):
+            return _failure("edge access log must come from a separate input")
         journal, xcsh, readback = (
             _evidence_object(json.loads(path.read_text(encoding="utf-8")), reason)
             for path, reason in (
@@ -588,8 +652,25 @@ def _assemble_from_files(args: argparse.Namespace) -> dict[str, Any]:
             )
         )
         signatures = set(args.signature)
-        with args.access_log.open(encoding="utf-8") as lines:
-            evidence = assemble_evidence(journal, xcsh, readback, lines, signatures)
+        with ExitStack() as logs:
+            origin_lines = (
+                logs.enter_context(args.access_log.open(encoding="utf-8"))
+                if args.access_log is not None
+                else ()
+            )
+            edge_lines = (
+                logs.enter_context(args.edge_access_log.open(encoding="utf-8"))
+                if args.edge_access_log is not None
+                else ()
+            )
+            evidence = assemble_evidence(
+                journal,
+                xcsh,
+                readback,
+                origin_lines,
+                signatures,
+                edge_access_lines=edge_lines,
+            )
         _write_evidence(args.output, evidence)
     except EvidenceError as error:
         return _failure(str(error))
@@ -613,7 +694,12 @@ def main() -> int:
     assembler.add_argument("--journal", type=Path, required=True)
     assembler.add_argument("--xcsh-waf", type=Path, required=True)
     assembler.add_argument("--readback", type=Path, required=True)
-    assembler.add_argument("--access-log", type=Path, required=True)
+    assembler.add_argument(
+        "--access-log", "--origin-access-log", type=Path, help="origin access log JSONL"
+    )
+    assembler.add_argument(
+        "--edge-access-log", type=Path, help="independent edge access log JSONL"
+    )
     assembler.add_argument("--output", type=Path, required=True)
     assembler.add_argument("--signature", action="append", required=True)
     args = parser.parse_args()

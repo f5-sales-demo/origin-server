@@ -26,6 +26,7 @@ def module():
 
 def evidence(action: str, status: int, configured_action: str):
     request_id = REQUEST_ID
+    access = {"request_id": request_id, "status": status}
     return {
         "journal": {
             "completed": True,
@@ -38,7 +39,10 @@ def evidence(action: str, status: int, configured_action: str):
                 "action": action,
             }
         ],
-        "access_events": [{"request_id": request_id, "status": status}],
+        "access_events": [] if action == "block" else [access],
+        "edge_access_events": (
+            [{**access, "upstream_forwarded": False}] if action == "block" else []
+        ),
         "configuration": {
             "deployment_verified": True,
             "route_verified": True,
@@ -57,14 +61,14 @@ def test_yes_requires_observed_block_and_exact_three_way_join():
     assert result["request_id"] == "82f1c972-f5a7-4fd5-9956-bafd8eebf3b4"
 
     missing_access = evidence("block", 403, "block")
-    missing_access["access_events"] = []
+    missing_access["edge_access_events"] = []
     assert qualify.classify(missing_access, {"200204115"})["result"] == "failed"
 
     configured_only = evidence("allow", 200, "block")
     assert qualify.classify(configured_only, {"200204115"})["result"] == "failed"
 
     duplicate_access = evidence("block", 403, "block")
-    duplicate_access["access_events"] *= 2
+    duplicate_access["edge_access_events"] *= 2
     assert qualify.classify(duplicate_access, {"200204115"})["result"] == "failed"
 
     wrong_status = evidence("block", 200, "block")
@@ -96,6 +100,63 @@ def test_no_requires_observed_report_explanation_and_remediation():
     assert qualify.classify(generic_remediation, {"200204115"})["result"] == "failed"
 
 
+def test_origin_only_403_cannot_prove_an_edge_block():
+    qualify = module()
+    document = evidence("block", 403, "block")
+    del document["edge_access_events"]
+    document["access_events"] = [{"request_id": REQUEST_ID, "status": 403}]
+    assert qualify.classify(document, {TARGET_SIGNATURE})["result"] == "failed"
+
+
+@pytest.mark.parametrize("forwarded", [True, None, 0, "false"])
+def test_edge_block_requires_explicit_boolean_no_forwarding(forwarded):
+    qualify = module()
+    document = evidence("block", 403, "block")
+    document["edge_access_events"][0]["upstream_forwarded"] = forwarded
+    assert qualify.classify(document, {TARGET_SIGNATURE})["result"] == "failed"
+
+
+def test_origin_observation_contradicts_edge_block_even_with_different_status():
+    qualify = module()
+    document = evidence("block", 403, "block")
+    document["access_events"] = [{"request_id": REQUEST_ID, "status": 200}]
+    assert qualify.classify(document, {TARGET_SIGNATURE})["result"] == "failed"
+
+
+def test_two_complete_joins_cannot_produce_a_binary_result():
+    qualify = module()
+    blocked = evidence("block", 403, "block")
+    other_id = "a10f5156-c85a-4875-b444-50e51da9e0e6"
+    for rows in (
+        blocked["journal"]["requests"],
+        blocked["waf_events"],
+        blocked["edge_access_events"],
+    ):
+        rows.append({**rows[0], "request_id": other_id})
+    assert qualify.classify(blocked, {TARGET_SIGNATURE})["result"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("edge_status", "forwarded", "expected"),
+    [(200, True, "No"), (200, False, "failed"), (403, True, "failed")],
+)
+def test_report_requires_consistent_optional_edge_evidence(
+    edge_status, forwarded, expected
+):
+    qualify = module()
+    document = evidence("report", 200, "report")
+    document["edge_access_events"] = [
+        {
+            "request_id": REQUEST_ID,
+            "status": edge_status,
+            "upstream_forwarded": forwarded,
+        }
+    ]
+    assert qualify.classify(document, {TARGET_SIGNATURE})["result"] == expected
+    document["access_events"].clear()
+    assert qualify.classify(document, {TARGET_SIGNATURE})["result"] == "failed"
+
+
 @pytest.mark.parametrize("action", ["allow", "drop", "unknown", ""])
 def test_every_other_observed_action_fails(action):
     qualify = module()
@@ -105,7 +166,9 @@ def test_every_other_observed_action_fails(action):
     )
 
 
-@pytest.mark.parametrize("collection", ["waf_events", "access_events"])
+@pytest.mark.parametrize(
+    "collection", ["waf_events", "access_events", "edge_access_events"]
+)
 @pytest.mark.parametrize("malformed", [None, "event", 7, ["event"]])
 def test_malformed_waf_or_access_event_fails_instead_of_raising(collection, malformed):
     qualify = module()
@@ -141,7 +204,7 @@ def assembly_inputs(action="report", status=200, configured="SIG_REPORT"):
         "policy": "private-policy",
         "explanation": "private-explanation",
     }
-    return journal, xcsh, readback, source["access_events"]
+    return journal, xcsh, readback, [{"request_id": REQUEST_ID, "status": status}]
 
 
 @pytest.mark.parametrize(
@@ -159,6 +222,15 @@ def test_assemble_normalizes_and_classifies_saved_evidence(
 ):
     qualify = module()
     journal, xcsh, readback, access = assembly_inputs(action, status, configured)
+    edge = []
+    if action.strip().lower() in {"block", "block_request"}:
+        edge.append(
+            {
+                **access.pop(),
+                "upstream_forwarded": False,
+                "upstream_host": "private-origin",
+            }
+        )
     access.insert(0, {"request_id": "-", "status": 200})
     assembled = qualify.assemble_evidence(
         journal,
@@ -166,9 +238,10 @@ def test_assemble_normalizes_and_classifies_saved_evidence(
         readback,
         map(json.dumps, access),
         {TARGET_SIGNATURE},
+        edge_access_lines=map(json.dumps, edge),
     )
     assert "private-" not in json.dumps(assembled)
-    assert len(assembled["access_events"]) == 1
+    assert len(assembled["access_events"]) + len(assembled["edge_access_events"]) == 1
     result = qualify.classify(assembled, {TARGET_SIGNATURE})
     assert result["result"] == expected
     if expected == "No":
@@ -219,19 +292,27 @@ def test_assemble_rejects_duplicate_intended_signatures():
         )
 
 
-def test_assemble_cli_writes_private_evidence_and_fails_without_origin_row(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize("with_edge", [False, True])
+def test_assemble_cli_requires_edge_log_for_block_and_writes_private_evidence(
+    tmp_path, monkeypatch, capsys, with_edge
 ):
     qualify = module()
     journal, xcsh, readback, _ = assembly_inputs("block", 403, "SIG_BLOCK")
     journal_path = tmp_path / "journal.json"
-    log_path = tmp_path / "access.jsonl"
+    log_path = tmp_path / "edge.jsonl"
     output = tmp_path / "evidence.json"
-    log_path.touch()
+    log_path.write_text(
+        json.dumps(
+            {"request_id": REQUEST_ID, "status": 403, "upstream_forwarded": False}
+        )
+        + "\n"
+        if with_edge
+        else ""
+    )
     argv = [
         "php2shell_qualification.py",
         "assemble",
-        "--access-log",
+        "--edge-access-log",
         str(log_path),
         "--signature",
         TARGET_SIGNATURE,
@@ -245,16 +326,42 @@ def test_assemble_cli_writes_private_evidence_and_fails_without_origin_row(
         argv.extend([source, str(path)])
     argv.extend(["--output", str(output)])
     monkeypatch.setattr(sys, "argv", argv)
-    assert qualify.main() == 1
-    assert "request-ID join" in json.loads(capsys.readouterr().out)["reasons"][0]
+    assert qualify.main() == (0 if with_edge else 1)
+    assert json.loads(capsys.readouterr().out)["result"] == (
+        "Yes" if with_edge else "failed"
+    )
     assert output.stat().st_mode & 0o777 == 0o600
-    assert json.loads(output.read_text())["access_events"] == []
+    saved = json.loads(output.read_text())
+    assert saved["access_events"] == []
+    assert len(saved["edge_access_events"]) == int(with_edge)
+    assert qualify.classify(saved, {TARGET_SIGNATURE})["result"] == (
+        "Yes" if with_edge else "failed"
+    )
+
+    argv.extend(["--origin-access-log", str(log_path)])
+    assert qualify.main() == 1
+    assert "separate input" in json.loads(capsys.readouterr().out)["reasons"][0]
+    del argv[-2:]
 
     original = journal_path.read_text()
     argv[-1] = str(journal_path)
     assert qualify.main() == 1
     assert "differ from all inputs" in json.loads(capsys.readouterr().out)["reasons"][0]
     assert journal_path.read_text() == original
+
+
+def test_assemble_rejects_unknown_edge_forwarding_state():
+    qualify = module()
+    journal, xcsh, readback, access = assembly_inputs("block", 403, "SIG_BLOCK")
+    with pytest.raises(qualify.EvidenceError, match="boolean upstream_forwarded"):
+        qualify.assemble_evidence(
+            journal,
+            xcsh,
+            readback,
+            (),
+            {TARGET_SIGNATURE},
+            edge_access_lines=map(json.dumps, access),
+        )
 
 
 def test_private_recipe_is_bounded_and_journal_omits_payload(tmp_path):

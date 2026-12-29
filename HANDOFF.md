@@ -21,15 +21,15 @@ pending a live binary qualification and independent teardown evidence.
 
 ## Offline evidence assembly
 
-The fixture supports an existing VM. The qualification tool can assemble and
-classify four saved inputs locally.
+The fixture supports an existing VM. The qualification tool correlates saved
+client, WAF, configuration, and access evidence locally.
 
 ```sh
 python3 scripts/php2shell_qualification.py assemble \
   --journal "$evidence_dir/journal.json" \
   --xcsh-waf "$evidence_dir/waf.json" \
   --readback "$evidence_dir/readback.json" \
-  --access-log "$evidence_dir/origin.jsonl" \
+  --edge-access-log "$evidence_dir/edge.jsonl" \
   --output "$evidence_dir/evidence.json" \
   --signature 200204115
 ```
@@ -45,8 +45,16 @@ python3 scripts/php2shell_qualification.py assemble \
   flags, and `configured_actions` keyed by signature ID. The tool derives
   the explanation and route-specific remediation from the normalized actions.
 - The origin JSONL contains rows with `request_id` and integer `status`.
-  It may contain unrelated rows. All rows for the exact UUID are preserved
-  so duplicate observations fail the join.
+- The normalized edge access JSONL contains `request_id`, integer `status`,
+  and boolean `upstream_forwarded` from an independent edge access record.
+  Use false only when the record establishes that the edge never forwarded
+  the request. A missing origin row alone cannot establish forwarding state.
+
+Pass `--edge-access-log` to qualify a block and `--origin-access-log` to
+qualify a report. Both can be supplied as separate files. `--access-log`
+remains an alias for the origin log. Matching rows are preserved, including
+duplicates. In saved evidence, `access_events` contains origin observations
+and `edge_access_events` contains edge observations.
 
 The tool writes a mode-0600 JSON file containing the matching rows, signature,
 actions, and verification flags. It excludes source URLs, tenant and host
@@ -57,16 +65,17 @@ before the output is replaced.
 ## Qualification boundary
 
 - `Yes` requires verified deployment, route, and policy, a unique client/WAF/
-  access-log join on the same request ID, an intended signature, configured
-  and observed block, and HTTP 403 in both client and access evidence.
+  edge-access join on the same request ID, an intended signature, configured
+  and observed block, matching HTTP 403, and explicit edge evidence that the
+  request was never forwarded. Any matching origin row contradicts that result.
 - `No` requires the same verified configuration and unique join, configured
   and observed report, a matching origin-reaching 2xx/3xx response, a
-  configuration explanation, and route-specific remediation.
+  configuration explanation, and route-specific remediation. If a matching
+  edge row is supplied, it must confirm forwarding and the response status.
 - Other evidence returns `failed` with a nonzero exit status.
 
-An edge-blocked request can have no origin log entry. Under the current
-three-way contract, that evidence returns `failed`. Resolve the required
-third observation before treating a missing origin row as proof of blocking.
+An origin-only evidence bundle can still support `No`. A previously assembled
+block bundle needs an independent edge access record to support `Yes`.
 
 ## Verification and open acceptance
 
